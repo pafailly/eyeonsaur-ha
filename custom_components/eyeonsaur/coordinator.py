@@ -2,8 +2,9 @@
 
 import asyncio
 import logging
-import random
 from asyncio import Task
+from calendar import monthrange
+from collections import Counter
 from datetime import datetime, timedelta
 
 from aiohttp import ClientResponseError
@@ -15,6 +16,7 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_registry import async_get
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
+    UpdateFailed,
 )
 from homeassistant.util.dt import as_local
 from homeassistant.util.dt import now as hass_now
@@ -39,7 +41,6 @@ from .helpers.const import (
     ENTRY_TOKEN,
     POLLING_INTERVAL,
 )
-from .helpers.dateutils import find_missing_dates, sync_reduce_missing_dates
 from .helpers.saur_db import SaurDatabaseHelper
 from .models import (
     ConsumptionData,
@@ -47,7 +48,6 @@ from .models import (
     Contract,
     Contracts,
     ContratId,
-    MissingDates,
     RelevePhysique,
     SaurData,
     SectionId,
@@ -99,8 +99,8 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
         )
         self._last_update_time: datetime = datetime.min
 
-        # Ajout de la blacklist
-        self.blacklisted_months: set[tuple[int, int]] = set()
+        # Vrai une fois les entités créées : l'injection devient possible
+        self._entities_ready = False
         self._background_tasks: list[Task[None]] = []
 
     async def async_shutdown(self) -> None:
@@ -111,6 +111,7 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
             task.cancel()
         if self.client:
             await self.client.close_session()
+        await super().async_shutdown()
 
     async def async_config_entry_first_refresh(self) -> None:
         """Handle the first refresh."""
@@ -187,15 +188,8 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
                 **device_info,  # MODIFclientId
             )
 
-            date_installation = as_local(
-                datetime.fromisoformat(compteur.releve_physique.date)
-            )
             task = self.hass.async_create_task(
-                self._async_fetch_monthly_data(
-                    year=date_installation.year,
-                    month=date_installation.month,
-                    compteur=compteur,
-                )
+                self._async_backfill_months(compteur)
             )
             self._background_tasks.append(task)
         # await asyncio.gather(*self._background_tasks)
@@ -214,6 +208,8 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
                 len(self._background_tasks),
             )
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
+            self._background_tasks.clear()
+        self._entities_ready = True
 
         for compteur in self._cached_data.compteurs:
             if compteur.isContractTerminated:
@@ -252,16 +248,25 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
 
         self._last_update_time = now
 
-        # Lancer les tâches de fond pour chaque compteur
+        errors: list[SaurApiError] = []
         for compteur in self._cached_data.compteurs:
             # Récupérer et stocker les données hebdomadaires
             await self._async_fetch_and_store_weekly_data(compteur=compteur)
+            # Récupérer l'ancre (dernier relevé physique)
+            try:
+                await self._async_apifetch_lastknown_data(compteur)
+            except SaurApiError as err:
+                _LOGGER.warning(
+                    "Relevé indisponible pour %s: %s", compteur.sectionId, err
+                )
+                errors.append(err)
 
-            task = self.hass.async_create_task(
-                self._async_backgroundupdate_data(compteur)
-            )
-            self._background_tasks.append(task)
-        await asyncio.gather(*self._background_tasks)
+        if errors and len(errors) == len(self._cached_data.compteurs):
+            self._last_update_time = datetime.min
+            raise UpdateFailed(str(errors[0])) from errors[0]
+
+        if self._entities_ready:
+            await self.async_inject_all_historical_data()
 
         return self._cached_data
 
@@ -270,7 +275,8 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
     ) -> None:
         """Récupère les données hebdomadaires et les stocke dans
         la base de données."""
-        now: datetime = hass_now() - timedelta(days=2, hours=10)
+        # La SAUR corrige les valeurs plusieurs jours après coup
+        now: datetime = hass_now() - timedelta(days=7)
         try:
             weekly_data: SaurResponseWeekly = (
                 await self.client.get_weekly_data(
@@ -313,19 +319,6 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
                 f"pour {compteur.sectionId}: {e}"
             )
 
-    async def _async_backgroundupdate_data(self, compteur: Compteur) -> None:
-        """Background task to fetch data from API and update."""
-        _LOGGER.debug(
-            "🔥🔥🔥🔥🔥🔥 _async_backgroundupdate_data 🔥🔥🔥🔥🔥🔥",
-        )
-        # Récupération de l'ancre
-        await self._async_apifetch_lastknown_data(compteur)
-
-        # Récupération de la semaine passée
-        # await self._async_fetch_last_week_data()
-        # datetime.utcnow() - timedelta(days=1) - timedelta(hours=10)
-        # (await self.i(now.year, now.month),)
-
     async def _async_apifetch_lastknown_data(self, compteur: Compteur) -> None:
         """Fetch the last known data from the API."""
         lastknown_data: SaurResponseLastKnow = (
@@ -358,11 +351,8 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
                 await self.client.get_monthly_data(year, month, section_id)
             )
         except (ClientResponseError, SaurApiError):
-            # Ajoute à la blacklist en cas d'erreur
-            self.blacklisted_months.add((year, month))
             _LOGGER.warning(
-                f"""Mois blacklisted ({year}, {month})
-                car non disponible"""
+                "Données SAUR indisponibles pour %s-%02d", year, month
             )
             return
         if not monthly_data:
@@ -381,41 +371,42 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
             consumptiondatas, section_id
         )
 
-    # async def _async_fetch_monthly_data(
-    #     self, year: int, month: int, compteur: Compteur
-    # ) -> None:
-    #     raise HomeAssistantError
+    async def _async_backfill_months(self, compteur: Compteur) -> None:
+        """Récupère les mois incomplets depuis le dernier relevé physique.
 
-    async def _async_fetch_monthly_data(
-        self, year: int, month: int, compteur: Compteur
-    ) -> None:
-        """Wrapper pour la récupération des données hebdomadaires."""
-        _LOGGER.debug(
-            "🔥🔥 _async_fetch_monthly_data  %s %s no_day for %s 🔥🔥",
-            year,
-            month,
-            compteur.sectionId,
-        )
-        await self._async_apifetch_and_sqlstore_monthly_data(
-            year, month, compteur.sectionId
-        )
-        _LOGGER.debug(
-            "🔥🔥 async_get_all_consumptions_with_absolute  %s 🔥🔥",
-            compteur.sectionId,
-        )
-        # Get all consumptions from SQLITE
-        all_consumptions: TheoreticalConsumptionDatas = (
-            await self.db_helper.async_get_all_consumptions_with_absolute(
-                compteur.sectionId
+        Les deux derniers mois sont toujours relus : leurs valeurs peuvent
+        encore être corrigées par la SAUR.
+        """
+        known_days = Counter(
+            consumption.date[:7]
+            for consumption in (
+                await self.db_helper.async_get_all_consumptions_with_absolute(
+                    compteur.sectionId
+                )
             )
         )
-        _LOGGER.debug(
-            "🔥🔥 TheoreticalConsumptionDatas  %s 🔥🔥",
-            all_consumptions,
-        )
+        today = hass_now()
+        current = today.year * 12 + today.month - 1
+        try:
+            start = as_local(
+                datetime.fromisoformat(compteur.releve_physique.date)
+            )
+            first = start.year * 12 + start.month - 1
+        except ValueError:  # relevé physique indisponible
+            first = current - 1
+        # Au plus 3 ans d'historique, et toujours les deux derniers mois
+        first = min(max(first, current - 36), current - 1)
 
-        # Détecte et traite les jours manquants
-        await self._async_handle_missing_dates(all_consumptions, compteur)
+        for index in range(first, current + 1):
+            year, month = index // 12, index % 12 + 1
+            is_complete = (
+                known_days[f"{year}-{month:02d}"] >= monthrange(year, month)[1]
+            )
+            if is_complete and index < current - 1:
+                continue
+            await self._async_apifetch_and_sqlstore_monthly_data(
+                year, month, compteur.sectionId
+            )
 
     async def _async_inject_historical_data(
         self,
@@ -465,36 +456,6 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
                 a_consumption.indexValue,
             )
 
-    async def _async_handle_missing_dates(
-        self,
-        all_consumptions: TheoreticalConsumptionDatas,
-        compteur: Compteur,
-    ) -> None:
-        """Gère les dates manquantes."""
-        _LOGGER.debug("🔥🔥 missing_dates 1/3: %s 🔥🔥", all_consumptions)
-        missing_dates: MissingDates = find_missing_dates(all_consumptions)
-        _LOGGER.debug("🔥🔥 missing_dates 2/3: %s 🔥🔥", missing_dates)
-
-        reduced_missing_dates = sync_reduce_missing_dates(
-            missing_dates, self.blacklisted_months
-        )
-        _LOGGER.debug(
-            "🔥🔥 reduced_missing_dates 3/3: %s 🔥🔥", reduced_missing_dates
-        )
-        if reduced_missing_dates and len(reduced_missing_dates) > 0:
-            # y, m, d = reduced_missing_dates.pop()
-            missing_date = reduced_missing_dates.pop()
-            y, m = missing_date.year, missing_date.month
-            delay = random.uniform(8, 35)
-            _LOGGER.debug("Temporisation de %s secondes", delay)
-            await asyncio.sleep(1)
-            self.hass.async_add_executor_job(
-                self._sync_fetch_monthly_data,
-                y,
-                m,
-                compteur,
-            )
-
     def updateRelevePhysique(
         self, compteur: Compteur, releve_physique: RelevePhysique
     ) -> None:
@@ -520,19 +481,6 @@ class SaurCoordinator(DataUpdateCoordinator[SaurData]):
                 return  # Met à jour et sort de la fonction
 
         print(f"Compteur non trouvé dans le cache: {compteur.sectionId}")
-
-    def _sync_fetch_monthly_data(
-        self, year: int, month: int, compteur: Compteur
-    ) -> None:
-        """Fonction synchrone pour la récupération des données hebdo."""
-
-        # Exécuter la coroutine dans le contexte Home Assistant
-        future = asyncio.run_coroutine_threadsafe(
-            self._async_fetch_monthly_data(year, month, compteur),
-            self.hass.loop,
-        )
-        # Attendre que le futur soit terminé, sans rien retourner
-        future.result()
 
     async def update_compteurs_with_delivery_points(
         self, saur_data: SaurData

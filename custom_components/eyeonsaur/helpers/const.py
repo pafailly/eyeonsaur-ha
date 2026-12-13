@@ -6,9 +6,6 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
 from homeassistant.const import (
-    ATTR_MANUFACTURER,
-    ATTR_MODEL,
-    ATTR_SERIAL_NUMBER,
     CONF_CLIENT_ID,
     CONF_DISCOVERY,
     CONF_EMAIL,
@@ -35,9 +32,9 @@ ENTRY_PASS: Final = CONF_PASSWORD
 ENTRY_UNDERSTAND: Final = CONF_DISCOVERY
 ENTRY_TOKEN: Final = CONF_TOKEN
 ENTRY_COMPTEURID: Final = CONF_UNIQUE_ID
-ENTRY_MANUFACTURER: Final = ATTR_MANUFACTURER
-ENTRY_MODEL: Final = ATTR_MODEL
-ENTRY_SERIAL_NUMBER: Final = ATTR_SERIAL_NUMBER
+ENTRY_MANUFACTURER: Final = "manufacturer"
+ENTRY_MODEL: Final = "model"
+ENTRY_SERIAL_NUMBER: Final = "serial_number"
 ENTRY_CREATED_AT: Final = "created_at"
 ENTRY_ABSOLUTE_CONSUMPTION: Final = "absolute_consumption"
 ENTRY_CLIENTID: Final = CONF_CLIENT_ID

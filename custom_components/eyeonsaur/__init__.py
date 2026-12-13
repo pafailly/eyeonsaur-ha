@@ -4,6 +4,8 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from saur_client import SaurApiError
 
 from .coordinator import SaurCoordinator
 from .helpers.const import DOMAIN, PLATFORMS
@@ -27,7 +29,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "unique_id": entry.entry_id,
     }
 
-    await coordinator.async_config_entry_first_refresh()
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except (SaurApiError, HomeAssistantError) as err:
+        # L'API SAUR est parfois indisponible (HTTP 500) : HA réessaiera
+        await coordinator.async_shutdown()
+        hass.data[DOMAIN].pop(entry.entry_id)
+        if isinstance(err, ConfigEntryNotReady):
+            raise
+        raise ConfigEntryNotReady(str(err)) from err
 
     # Set up platforms (creates sensor entities)
     await hass.config_entries.async_forward_entry_setups(

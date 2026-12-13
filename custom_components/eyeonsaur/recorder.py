@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 from homeassistant.components.recorder.models import (
     StatisticData,
+    StatisticMeanType,
     StatisticMetaData,
 )
 from homeassistant.components.recorder.statistics import (
@@ -17,6 +18,7 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.const import UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.util.dt import as_local
+from homeassistant.util.unit_conversion import VolumeConverter
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,11 +59,12 @@ class SaurRecorder:
         end_of_day = as_local(end_of_day)
 
         metadata: StatisticMetaData = StatisticMetaData(
-            has_mean=False,
+            mean_type=StatisticMeanType.NONE,
             has_sum=True,
             name=f"EyeOnSaur Consumption of {statistic_id}",
             source="recorder",
             statistic_id=statistic_id,
+            unit_class=VolumeConverter.UNIT_CLASS,
             unit_of_measurement=UnitOfVolume.CUBIC_METERS,
         )
 
